@@ -40,3 +40,21 @@ def knockout_first_round(seeds: list[int]) -> list[tuple[int, int | None]]:
         m = len(order) * 2
         order = [x for o in order for x in (o, m - 1 - o)]
     return [(slots[order[i]], slots[order[i + 1]]) for i in range(0, size, 2)]
+
+
+def knockout_bracket(seeds: list[int]) -> list[list[tuple[int | None, int | None]]]:
+    """Llave completa: la primera ronda (con byes) y las siguientes vacías, hasta la final.
+    La ronda r+1, cruce s, se alimenta de los ganadores de los cruces 2s y 2s+1 de la ronda r."""
+    rounds = [knockout_first_round(seeds)]
+    n = len(rounds[0])
+    while n > 1:
+        n //= 2
+        rounds.append([(None, None)] * n)
+    return rounds
+
+
+def round_name(round_no: int, total_rounds: int) -> str:
+    """Nombre de una ronda de eliminación contando desde la final."""
+    left = total_rounds - round_no
+    return {0: "Final", 1: "Semifinal", 2: "Cuartos de final", 3: "Octavos de final"}.get(
+        left, f"Ronda {round_no}")

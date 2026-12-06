@@ -1,8 +1,9 @@
 """Replay instantáneo: guarda los últimos N segundos de cámara y los exporta a mp4 al pedido.
 
-Los frames se guardan comprimidos (JPEG) en memoria para que 3 minutos no ocupen GBs:
-a 960 px de ancho y 25 fps son unos 200-300 MB (medido con fotos reales; más si la cámara
-tiene mucho ruido). Bajá `fps` o `max_width` si necesitás menos.
+Por defecto guarda los últimos 5 minutos. Los frames van comprimidos (JPEG) en memoria para
+que no ocupen GBs: con fotos reales, 3 minutos a 960 px y 25 fps midieron 200-300 MB, así que
+5 minutos son unos 350-500 MB (más si la cámara tiene mucho ruido). Bajá `seconds`, `fps` o
+`max_width` si necesitás menos.
 El mp4 sale en H.264 (el único formato que reproduce cualquier navegador).
 """
 from __future__ import annotations
@@ -18,7 +19,7 @@ import numpy as np
 
 
 class ReplayBuffer:
-    def __init__(self, seconds: float = 180.0, fps: float = 25.0, max_width: int = 960,
+    def __init__(self, seconds: float = 300.0, fps: float = 25.0, max_width: int = 960,
                  jpeg_quality: int = 75):
         self.seconds = seconds
         # Tope blando: acepta intervalos de >=75% del ideal. Con tope estricto, una cámara de

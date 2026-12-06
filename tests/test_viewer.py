@@ -125,3 +125,59 @@ def test_pagina_quiero_jugar(tmp_path):
         assert b"/quiero-jugar" in get(f"{base}/")[2]
     finally:
         srv.shutdown(); db.close()
+
+
+def test_llave_sets_y_api_json(tmp_path):
+    import json
+    db = Store(":memory:")
+    ids = [db.add_player(n) for n in ("<b>Ana</b>", "Beto", "Cami", "Dani")]
+    t = db.create_tournament("Copa", "padel", ids[0])
+    for p in ids[1:]:
+        db.join_tournament(t, p)
+    db.schedule_knockout(t)
+    br = db.knockout_bracket(t)[0]
+    m = db.start_bracket_match(br["id"], dorsal_a=1, dorsal_b=2)
+    db.record_set(m, 6, 4); db.record_set(m, 7, 5)
+    db.finish_match(m)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(db, tmp_path))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_port}"
+    try:
+        status, _, body = get(f"{base}/torneo/{t}")
+        assert status == 200 and b"Llave" in body and b"Semifinal" in body and b"Final" in body
+        assert b"por definir" in body and b"<b>Ana" not in body
+        status, _, body = get(f"{base}/partido/{m}")
+        assert b"Sets: 6-4 | 7-5" in body and b"http-equiv=refresh" not in body   # terminado: no refresca
+        m2 = db.start_bracket_match(db.knockout_bracket(t)[1]["id"])
+        assert b"http-equiv=refresh" in get(f"{base}/partido/{m2}")[2]               # en juego: refresca
+
+        status, h, body = get(f"{base}/api/torneo/{t}")
+        data = json.loads(body)
+        assert status == 200 and h["Content-Type"].startswith("application/json")
+        assert len(data["bracket"]) == 3 and data["tournament"]["name"] == "Copa"
+        assert json.loads(get(f"{base}/api/partido/{m}")[2])["sets"] == [[6, 4], [7, 5]]
+        assert len(json.loads(get(f"{base}/api/jugadores")[2])) == 4
+        assert json.loads(get(f"{base}/api/jugador/{ids[0]}")[2])["stats"]["wins"] == 1
+        assert get(f"{base}/api/quiero-jugar")[0] == 200
+        assert get(f"{base}/api/quiero-jugar?dia=mal")[0] == 400
+        for ruta in ("jugador/999", "torneo/999", "partido/999", "nada"):
+            assert get(f"{base}/api/{ruta}")[0] == 404
+    finally:
+        srv.shutdown(); db.close()
+
+
+def test_campeon_de_equipo_en_la_pagina(tmp_path):
+    db = Store(":memory:")
+    a, b = db.add_player("Ana"), db.add_player("Beto")
+    t = db.create_tournament("Liga", "futbol", a)
+    db.create_team(t, "Rojos <x>", [a]); db.create_team(t, "Azules", [b])
+    db.schedule_teams(t)
+    m = db.start_team_fixture(db.team_fixtures(t)[0]["id"], dorsals={a: 1, b: 2})
+    db.add_event(m, a, "gol"); db.finish_match(m); db.close_tournament(t)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(db, tmp_path))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        body = get(f"http://127.0.0.1:{srv.server_port}/torneo/{t}")[2]
+        assert b"Campe\xc3\xb3n: Rojos &lt;x&gt;" in body
+    finally:
+        srv.shutdown(); db.close()

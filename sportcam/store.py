@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from . import fixtures as fx
-from . import tournaments
+from . import scoring, tournaments
 from .sports import get_sport
 
 SCHEMA = """
@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS faces(
 CREATE TABLE IF NOT EXISTS tournaments(
   id INTEGER PRIMARY KEY, name TEXT NOT NULL, sport TEXT NOT NULL,
   owner_id INTEGER NOT NULL REFERENCES players(id), rank_by TEXT NOT NULL,
-  created_at REAL NOT NULL, closed_at REAL, champion_id INTEGER REFERENCES players(id));
+  created_at REAL NOT NULL, closed_at REAL, champion_id INTEGER REFERENCES players(id),
+  champion_team_id INTEGER REFERENCES teams(id));
 CREATE TABLE IF NOT EXISTS tournament_players(
   tournament_id INTEGER NOT NULL REFERENCES tournaments(id),
   player_id INTEGER NOT NULL REFERENCES players(id),
@@ -49,6 +50,15 @@ CREATE TABLE IF NOT EXISTS team_fixtures(
   id INTEGER PRIMARY KEY, tournament_id INTEGER NOT NULL REFERENCES tournaments(id),
   round INTEGER NOT NULL, a_team INTEGER NOT NULL REFERENCES teams(id),
   b_team INTEGER NOT NULL REFERENCES teams(id), match_id INTEGER REFERENCES matches(id));
+CREATE TABLE IF NOT EXISTS bracket_matches(
+  id INTEGER PRIMARY KEY, tournament_id INTEGER NOT NULL REFERENCES tournaments(id),
+  round INTEGER NOT NULL, slot INTEGER NOT NULL,
+  a_id INTEGER REFERENCES players(id), b_id INTEGER REFERENCES players(id),
+  match_id INTEGER REFERENCES matches(id), winner_id INTEGER REFERENCES players(id),
+  UNIQUE(tournament_id, round, slot));
+CREATE TABLE IF NOT EXISTS match_sets(
+  match_id INTEGER NOT NULL REFERENCES matches(id), set_no INTEGER NOT NULL,
+  games_a INTEGER NOT NULL, games_b INTEGER NOT NULL, PRIMARY KEY(match_id, set_no));
 CREATE TABLE IF NOT EXISTS lobby_posts(
   id INTEGER PRIMARY KEY, sport TEXT NOT NULL, name TEXT,
   creator_id INTEGER NOT NULL REFERENCES players(id),
@@ -99,7 +109,8 @@ class Store:
         """Bases creadas con versiones anteriores: agrega las columnas nuevas."""
         for table, col, ddl in (
                 ("clips", "kind", "TEXT NOT NULL DEFAULT 'full'"),
-                ("match_players", "checked_in", "INTEGER NOT NULL DEFAULT 0")):
+                ("match_players", "checked_in", "INTEGER NOT NULL DEFAULT 0"),
+                ("tournaments", "champion_team_id", "INTEGER REFERENCES teams(id)")):
             cols = {r["name"] for r in self._db.execute(f"PRAGMA table_info({table})")}
             if col not in cols:
                 self._db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
@@ -193,6 +204,12 @@ class Store:
         return bool(self._q("SELECT 1 FROM match_players WHERE match_id=? AND player_id=?",
                             (match_id, player_id)))
 
+    def match_player(self, match_id: int, player_id: int) -> dict | None:
+        """Equipo ('A'/'B') y dorsal de un jugador en un partido."""
+        rows = self._q("SELECT side, dorsal FROM match_players WHERE match_id=? AND player_id=?",
+                       (match_id, player_id))
+        return dict(rows[0]) if rows else None
+
     def player_by_dorsal(self, match_id: int, dorsal: int) -> int | None:
         rows = self._q("SELECT player_id FROM match_players WHERE match_id=? AND dorsal=?",
                        (match_id, dorsal))
@@ -256,17 +273,57 @@ class Store:
     def finish_match(self, match_id: int, winner_side: str | None = None) -> str:
         """Cierra el partido. Devuelve 'A', 'B' o 'D' (empate).
 
-        Sin `winner_side` se decide por el marcador (suma de puntos de los eventos).
+        Sin `winner_side` se decide por los sets (pádel con sets cargados) o, si no hay,
+        por el marcador (suma de puntos de los eventos). En una llave de eliminación no hay
+        empate: hay que indicar quién pasa con `winner_side`. El ganador avanza solo.
         """
         self._require_open_match(match_id)
-        if winner_side is None:
-            s = self.match_score(match_id)
-            winner_side = "A" if s["A"] > s["B"] else "B" if s["B"] > s["A"] else "D"
-        if winner_side not in ("A", "B", "D"):
+        sets = self.match_sets(match_id)
+        if winner_side is not None and winner_side not in ("A", "B", "D"):
             raise ValueError("winner_side debe ser 'A', 'B' o 'D'")
-        self._w("UPDATE matches SET finished_at=?, winner=? WHERE id=?",
-                (time.time(), winner_side, match_id))
+        by_sets = scoring.sets_winner([(x["games_a"], x["games_b"]) for x in sets])
+        if winner_side is None:
+            if sets:
+                if by_sets is None:
+                    raise ValueError("faltan sets: nadie ganó 2 todavía (o indicá winner_side)")
+                winner_side = by_sets
+            else:
+                s = self.match_score(match_id)
+                winner_side = "A" if s["A"] > s["B"] else "B" if s["B"] > s["A"] else "D"
+        elif by_sets is not None and winner_side != by_sets:
+            raise ValueError(f"los sets dan ganador '{by_sets}', no '{winner_side}'")
+        slot = self._q("SELECT * FROM bracket_matches WHERE match_id=?", (match_id,))
+        if slot and winner_side == "D":
+            raise ValueError("en una llave de eliminación no hay empate: indicá winner_side 'A' o 'B'")
+        with self._lock, self._db:
+            self._db.execute("UPDATE matches SET finished_at=?, winner=? WHERE id=?",
+                             (time.time(), winner_side, match_id))
+            if slot:
+                br = slot[0]
+                self._advance(br["tournament_id"], br["round"], br["slot"],
+                              br["a_id"] if winner_side == "A" else br["b_id"])
         return winner_side
+
+    # ------------------------------------------------------------ sets (pádel)
+    def record_set(self, match_id: int, games_a: int, games_b: int) -> int:
+        """Carga un set de pádel (ej. 6-4). Devuelve el número de set. Al mejor de 3."""
+        m = self._require_open_match(match_id)
+        if m["sport"] != "padel":
+            raise ValueError("los sets son solo para pádel")
+        if not scoring.valid_set(games_a, games_b):
+            raise ValueError(f"{games_a}-{games_b} no es un set válido (6-0..6-4, 7-5 o 7-6)")
+        sets = self.match_sets(match_id)
+        if scoring.sets_winner([(x["games_a"], x["games_b"]) for x in sets]) is not None:
+            raise ValueError("el partido ya está definido por sets")
+        n = len(sets) + 1
+        self._w("INSERT INTO match_sets(match_id, set_no, games_a, games_b) VALUES (?,?,?,?)",
+                (match_id, n, games_a, games_b))
+        return n
+
+    def match_sets(self, match_id: int) -> list[dict]:
+        return [dict(r) for r in self._q(
+            "SELECT set_no, games_a, games_b FROM match_sets WHERE match_id=? ORDER BY set_no",
+            (match_id,))]
 
     def _require_open_match(self, match_id: int) -> dict:
         m = self.get_match(match_id)
@@ -374,8 +431,9 @@ class Store:
             "SELECT COUNT(*) AS n FROM tournament_players tp JOIN tournaments t "
             "ON t.id=tp.tournament_id WHERE tp.player_id=?" + tflt, (player_id, *tparams))[0]["n"]
         t_won = self._q(
-            "SELECT COUNT(*) AS n FROM tournaments t WHERE t.champion_id=?" + tflt,
-            (player_id, *tparams))[0]["n"]
+            "SELECT COUNT(*) AS n FROM tournaments t WHERE (t.champion_id=? OR t.champion_team_id IN "
+            "(SELECT team_id FROM team_members WHERE player_id=?))" + tflt,
+            (player_id, player_id, *tparams))[0]["n"]
 
         return {
             "matches": played, "wins": wins, "losses": losses, "draws": draws,
@@ -430,16 +488,30 @@ class Store:
         return tournaments.rank(stats, t["rank_by"])
 
     def close_tournament(self, tournament_id: int) -> int | None:
-        """Cierra el torneo y fija al campeón (primero de la tabla). None si nadie jugó."""
+        """Cierra el torneo y fija al campeón. Devuelve el id del jugador campeón (None si nadie
+        jugó, si el torneo es por equipos o si la final no se jugó); en torneos por equipos el
+        campeón queda en `get_tournament(id)["champion_team_id"]`.
+
+        Campeón: ganador de la final (llaves), primer equipo de la tabla (por equipos) o
+        primero de la tabla de jugadores."""
         t = self.get_tournament(tournament_id)
         if t is None:
             raise ValueError(f"torneo {tournament_id} no existe")
         if t["closed_at"] is not None:
             raise ValueError("el torneo ya está cerrado")
-        board = self.leaderboard(tournament_id)
-        champion = board[0]["player_id"] if board and board[0]["matches"] > 0 else None
-        self._w("UPDATE tournaments SET closed_at=?, champion_id=? WHERE id=?",
-                (time.time(), champion, tournament_id))
+        champion = champion_team = None
+        bracket = self.knockout_bracket(tournament_id)
+        if bracket:
+            champion = bracket[-1]["winner_id"]
+        elif self.list_teams(tournament_id):
+            table = self.team_standings(tournament_id)
+            if table and table[0]["played"] > 0:
+                champion_team = table[0]["team_id"]
+        else:
+            board = self.leaderboard(tournament_id)
+            champion = board[0]["player_id"] if board and board[0]["matches"] > 0 else None
+        self._w("UPDATE tournaments SET closed_at=?, champion_id=?, champion_team_id=? WHERE id=?",
+                (time.time(), champion, champion_team, tournament_id))
         return champion
 
     # ----------------------------------------------------------- calendario
@@ -490,6 +562,82 @@ class Store:
         self._w("UPDATE fixtures SET match_id=? WHERE id=?", (m, fixture_id))
         return m
 
+    # ------------------------------------------------- llaves de eliminación
+    def schedule_knockout(self, tournament_id: int, seeds: list[int] | None = None) -> int:
+        """Arma la llave de eliminación con los miembros del torneo. `seeds` = ids ordenados del
+        mejor al peor sembrado (por defecto, por orden de ingreso). Los byes pasan solos.
+        Devuelve cuántos partidos hay que jugar."""
+        t = self.get_tournament(tournament_id)
+        if t is None:
+            raise ValueError(f"torneo {tournament_id} no existe")
+        if t["closed_at"] is not None:
+            raise ValueError("el torneo ya está cerrado")
+        if (self._q("SELECT 1 FROM fixtures WHERE tournament_id=?", (tournament_id,))
+                or self._q("SELECT 1 FROM team_fixtures WHERE tournament_id=?", (tournament_id,))
+                or self._q("SELECT 1 FROM bracket_matches WHERE tournament_id=?", (tournament_id,))):
+            raise ValueError("el torneo ya tiene calendario o llave")
+        members = sorted(r["player_id"] for r in self._q(
+            "SELECT player_id FROM tournament_players WHERE tournament_id=?", (tournament_id,)))
+        seeds = list(members if seeds is None else seeds)
+        if sorted(seeds) != members:
+            raise ValueError("seeds debe tener exactamente a los jugadores del torneo, sin repetir")
+        rounds = fx.knockout_bracket(seeds)
+        with self._lock, self._db:
+            for r, pairs in enumerate(rounds, 1):
+                for slot, (a, b) in enumerate(pairs):
+                    self._db.execute("INSERT INTO bracket_matches(tournament_id, round, slot, a_id, b_id) "
+                                     "VALUES (?,?,?,?,?)", (tournament_id, r, slot, a, b))
+            for slot, (a, b) in enumerate(rounds[0]):
+                if b is None:                       # bye: pasa directo a la ronda siguiente
+                    self._advance(tournament_id, 1, slot, a)
+        return len(members) - 1
+
+    def _advance(self, tournament_id: int, round_no: int, slot: int, winner_id: int) -> None:
+        """Fija al ganador de un cruce y lo coloca en el cruce de la ronda siguiente.
+        Va dentro de la transacción del llamador (no hace commit propio)."""
+        self._db.execute("UPDATE bracket_matches SET winner_id=? WHERE tournament_id=? AND round=? "
+                         "AND slot=?", (winner_id, tournament_id, round_no, slot))
+        col = "a_id" if slot % 2 == 0 else "b_id"
+        self._db.execute(f"UPDATE bracket_matches SET {col}=? WHERE tournament_id=? AND round=? "
+                         "AND slot=?", (winner_id, tournament_id, round_no + 1, slot // 2))
+
+    def knockout_bracket(self, tournament_id: int) -> list[dict]:
+        """Cruces de la llave por ronda. Estado: 'esperando' (falta rival), 'libre' (bye),
+        'pendiente', 'en juego' o 'jugado'."""
+        rounds = max((r["n"] for r in self._q(
+            "SELECT MAX(round) AS n FROM bracket_matches WHERE tournament_id=?", (tournament_id,))
+            if r["n"]), default=0)
+        out = []
+        for r in self._q(
+                "SELECT b.*, m.finished_at, m.winner FROM bracket_matches b LEFT JOIN matches m "
+                "ON m.id=b.match_id WHERE b.tournament_id=? ORDER BY b.round, b.slot", (tournament_id,)):
+            d = dict(r)
+            d["rounds"] = rounds
+            d["round_name"] = fx.round_name(d["round"], rounds)
+            d["status"] = ("jugado" if d["finished_at"] else "en juego" if d["match_id"] is not None
+                           else "libre" if d["round"] == 1 and d["b_id"] is None
+                           else "esperando" if d["a_id"] is None or d["b_id"] is None else "pendiente")
+            out.append(d)
+        return out
+
+    def start_bracket_match(self, bracket_id: int, *, dorsal_a: int | None = None,
+                            dorsal_b: int | None = None) -> int:
+        """Crea el partido de un cruce de la llave (necesita sus dos jugadores). Devuelve match_id."""
+        rows = self._q("SELECT b.*, t.sport FROM bracket_matches b JOIN tournaments t "
+                       "ON t.id=b.tournament_id WHERE b.id=?", (bracket_id,))
+        if not rows:
+            raise ValueError(f"cruce {bracket_id} no existe")
+        br = rows[0]
+        if br["match_id"] is not None or br["winner_id"] is not None:
+            raise ValueError("ese cruce ya se jugó o pasó por bye")
+        if br["a_id"] is None or br["b_id"] is None:
+            raise ValueError("todavía no se conocen los dos jugadores de este cruce")
+        m = self.create_match(br["sport"], tournament_id=br["tournament_id"])
+        self.add_match_player(m, br["a_id"], "A", dorsal_a)
+        self.add_match_player(m, br["b_id"], "B", dorsal_b)
+        self._w("UPDATE bracket_matches SET match_id=? WHERE id=?", (m, bracket_id))
+        return m
+
     # -------------------------------------------------------------- resumen
     def match_summary(self, match_id: int) -> dict:
         """Marcador, eventos por jugador y la figura (MVP) del partido."""
@@ -513,7 +661,8 @@ class Store:
             mvp = None
         return {"match_id": match_id, "sport": m["sport"], "score": self.match_score(match_id),
                 "winner": m["winner"], "finished": m["finished_at"] is not None,
-                "players": players, "mvp": mvp["player_id"] if mvp else None}
+                "players": players, "mvp": mvp["player_id"] if mvp else None,
+                "sets": [(x["games_a"], x["games_b"]) for x in self.match_sets(match_id)]}
 
     # ------------------------------------------------------ torneos por equipos
     def create_team(self, tournament_id: int, name: str, player_ids: list[int]) -> int:

@@ -6,6 +6,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # para `import sportcam` sin instalar
 
+for _stream in (sys.stdout, sys.stderr):      # acentos bien en la consola de Windows
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+
 import cv2  # noqa: E402
 
 from sportcam.gestures import HAND_CONNECTIONS  # noqa: E402

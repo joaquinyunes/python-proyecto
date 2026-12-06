@@ -6,14 +6,18 @@ Estadísticas deportivas con una cámara y Python. Son **funciones para meter en
 |---|---|---|
 | Leer un número mostrando los dedos (0–10, dos manos; 2 cifras para dorsales) | `sportcam/gestures.py` | lógica probada; **falta probar con tu cámara** |
 | Identificar jugadores por la cara | `sportcam/faces.py` | probado con una foto real |
-| Replay de los últimos 3 min al marcar un gol, exportado a mp4 | `sportcam/replay.py` | probado de punta a punta |
+| Replay de los últimos 5 min al marcar un gol, exportado a mp4 | `sportcam/replay.py` | probado de punta a punta |
 | Deportes (fútbol, básquet, pádel; agregás los que quieras) | `sportcam/sports.py` | probado |
 | Estadísticas, partidos, torneos con reglas elegibles | `sportcam/store.py`, `tournaments.py` | probado |
 | Gesto → evento → clip, todo junto | `sportcam/session.py` | probado con manos/caras simuladas |
 | Códigos de partido, check-in, deshacer, plan B manual, resumen de 30 s, purga de clips | `store.py`, `session.py`, `maintenance.py` | probado |
-| Calendario todos-contra-todos, llaves de eliminación, resumen y figura del partido | `fixtures.py`, `store.py` | probado |
+| Calendario todos-contra-todos, resumen y figura del partido | `fixtures.py`, `store.py` | probado |
+| Llaves de eliminación completas (byes, el ganador avanza solo, campeón = ganador de la final) | `fixtures.py`, `store.py` | probado |
+| Pádel por sets (6-4, 7-5, 7-6; al mejor de 3) | `scoring.py`, `store.py` | probado |
 | "Quiero jugar": equipos armados / incompletos, filtros por día y deporte, emparejar | `sportcam/lobby.py` | probado |
-| Páginas web: jugadores y jugadas, torneos (tabla + calendario), partidos | `sportcam/viewer.py` | probado |
+| Páginas web: jugadores y jugadas, torneos (tabla, calendario, llave), partidos en vivo | `sportcam/viewer.py` | probado |
+| API JSON de solo lectura (`/api/torneo/ID`, `/api/partido/ID`...) para tu app o tu front | `sportcam/viewer.py` | probado |
+| Mandar cada jugada a la web del club (SportCenter Pro) y anularla si se deshace | `sportcam/remote.py` | probado contra la web real en local |
 
 El marketplace / inscripciones es tu app: `Store` es una implementación de referencia en SQLite;
 si ya tenés tu base, replicá esos métodos.
@@ -52,7 +56,8 @@ Durante el partido, quien juega muestra el gesto:
 
 - **1 dedo = gol** · 2 = asistencia · 3 = atajada (en básquet 1–7: libre, doble, triple, asistencia, rebote, robo, tapón; en pádel 1–4).
 - Si la cámara reconoce su cara, queda anotado. Si no, bajá la mano y mostrá tu **número de camiseta** (`1` y después puño = `10`).
-- En un gol se guarda el video de los **últimos 3 minutos** y aparece en la página del jugador.
+- En un gol se guarda el video de los **últimos 5 minutos** y aparece en la página del jugador
+  (`--clip-segundos` lo cambia).
 
 ## Quiero jugar (equipos armados y equipos incompletos)
 
@@ -89,7 +94,7 @@ La web es de solo lectura: publicar y sumarse se hace desde tu app con estas fun
 5. **Durante el partido:** gesto de evento + número, o la cara si se ve. Un error se corrige con **dos manos
    abiertas (10 dedos)** = deshacer, o con `session.undo_last()` / `store.undo_event(id)`.
    Si el gesto no anda, `session.record_manual("gol", dorsal=10)` desde un botón del celular.
-6. **Clips:** cada gol guarda el video de 3 min y un resumen de 30 s. `purge_old_clips(store, "clips", 30)` borra los viejos.
+6. **Clips:** cada gol guarda el video de 5 min y un resumen de 30 s. `purge_old_clips(store, "clips", 30)` borra los viejos.
 
 ## Usarlo desde tu app
 
@@ -111,7 +116,7 @@ m = db.create_match("futbol", tournament_id=t)
 db.add_match_player(m, ana, "A", dorsal=10)
 db.add_match_player(m, beto, "B", dorsal=7)
 
-session = MatchSession(db, m, hands=HandTracker(), replay=ReplayBuffer(seconds=180))
+session = MatchSession(db, m, hands=HandTracker(), replay=ReplayBuffer(seconds=300))
 for frame, t_seg in tu_fuente_de_video():           # frames BGR de OpenCV
     for aviso in session.process(frame, t_seg):      # eventos / mensajes para mostrar
         print(aviso.message)
@@ -133,7 +138,28 @@ db.match_summary(m)                            # marcador, acciones por jugador 
 from sportcam.fixtures import knockout_first_round
 knockout_first_round([1, 2, 3, 4, 5])          # llaves con byes para los mejores sembrados
 ```
-`python -m sportcam.viewer` ahora también muestra `/torneo/ID` y `/partido/ID`.
+`python -m sportcam.viewer` también muestra `/torneo/ID` y `/partido/ID` (los partidos en juego se refrescan solos cada 10 s).
+
+Llaves de eliminación (el ganador avanza solo; los byes pasan directo):
+
+```python
+db.schedule_knockout(t, seeds=[ana, beto, cami, dani, eli])   # del mejor al peor sembrado
+for cruce in db.knockout_bracket(t):                           # estado: esperando / libre / pendiente / en juego / jugado
+    ...
+m = db.start_bracket_match(cruce["id"], dorsal_a=10, dorsal_b=7)
+db.finish_match(m, winner_side="A")      # en eliminación no hay empate: si es 0-0 hay que indicar quién pasa
+db.close_tournament(t)                   # campeón = ganador de la final
+```
+
+Pádel por sets (si cargás sets, el ganador sale de ahí):
+
+```python
+m = db.create_match("padel"); db.add_match_player(m, ana, "A"); db.add_match_player(m, beto, "B")
+db.record_set(m, 6, 4); db.record_set(m, 5, 7); db.record_set(m, 7, 6)
+db.finish_match(m)                       # "A" (2 sets a 1)
+```
+
+Sin cámara, todo el flujo de torneos se puede probar con `python demos/torneo.py demo`.
 Torneos por equipos (equipo contra equipo):
 
 ```python
@@ -144,6 +170,7 @@ m = db.start_team_fixture(db.team_fixtures(t)[0]["id"], dorsals={ana: 10, beto: 
 db.team_standings(t)                                  # 3/1/0 puntos, desempate por diferencia y goles a favor
 ```
 Los jugadores siguen acumulando sus propias estadísticas y `leaderboard(t)` sigue funcionando.
+`close_tournament(t)` fija al equipo campeón (`get_tournament(t)["champion_team_id"]`) y cuenta el torneo ganado para cada integrante.
 `schedule_tournament` (sin equipos) arma cruces jugador contra jugador.
 
 Criterios de torneo (`rank_by`): `wins`, `losses`, `draws`, `matches`, `win_rate`, `points`,
@@ -165,9 +192,33 @@ Deporte propio: `register_sport(Sport("tenis", "Tenis", (EventType("ace", "Ace",
 - **Caras:** probado con una sola persona real (distancia 0,08–0,12 de la misma cara con otra escala y
   luz; límite 0,5). No pude medir cuánto confunde a dos personas parecidas. La cara debe verse grande:
   en una cancha entera con la cámara lejos no va a reconocer a nadie; para eso está el dorsal.
-- **Pádel:** cuenta puntos ganados y golpes; el resultado del partido se indica con
-  `finish_match(m, winner_side="A")` (games/sets los lleva tu app).
-- **Memoria:** el buffer de 3 minutos usa unos 200–300 MB a 960 px / 25 fps.
+- **Pádel:** además de contar puntos ganados y golpes, lleva los sets (`record_set`). No modela el
+  tercer set como súper tie-break ni el conteo punto a punto dentro de un game.
+- **Memoria:** 3 minutos midieron 200–300 MB a 960 px / 25 fps, así que los 5 minutos por defecto
+  son unos 350–500 MB. Si la máquina de la cancha tiene poca memoria, bajá `seconds` o `fps`.
+
+## Conectarlo con la web del club (SportCenter Pro)
+
+En la web, cada partido tiene una **planilla con código** (Partidos → Armar la planilla) y los
+jugadores se suman desde el celular con su equipo (A/B) y su número de camiseta. La cámara manda cada
+jugada a esa planilla y la web se la suma al jugador como **estadística verificada** (con el video del
+gol si los clips están publicados en https):
+
+```python
+from sportcam.remote import WebReporter
+
+web = WebReporter("https://tu-club.com", "BQRVCY", clave,          # clave = CAMERA_API_KEY de la web
+                  clips_base_url="https://cdn.tu-club.com/clips")  # opcional
+session = MatchSession(db, m, hands=HandTracker(), replay=ReplayBuffer(), reporter=web)
+```
+
+O con la demo: `set SPORTCAM_CAMERA_KEY=...` y
+`python demos/partido.py --jugador Ana:A:10 --web https://tu-club.com --codigo-web BQRVCY`.
+
+- Los dorsales y equipos tienen que ser los mismos en la cámara y en la planilla web.
+- Los envíos van en otro hilo: si se corta internet, la cámara sigue y el aviso queda en `web.errors`.
+- Las dos manos abiertas (deshacer) también anulan la jugada en la web.
+- La web lleva fútbol (gol, asistencia, atajada); los eventos de otros deportes no se mandan.
 
 ## Privacidad
 

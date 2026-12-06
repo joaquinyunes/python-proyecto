@@ -6,9 +6,11 @@ Gramática de gestos (el número de dedos del primer gesto elige el evento del d
   2. Si no hay cara reconocida, se pide el número de camiseta con los dedos (1 y puño = 10) y se
      asigna al jugador de ese dorsal en el partido.
   3. Si el evento tiene `clip=True` (ej. gol), se guarda el replay de los últimos segundos
-     (completo, 3 min) y además un resumen corto.
+     (completo, 5 min) y además un resumen corto.
   4. Dos manos abiertas (10 dedos) sostenidas = DESHACER el último evento.
 Plan B sin gestos: record_manual() (ej. botón en el celular del organizador).
+Con `reporter` (remote.WebReporter) cada jugada se manda también a la web del club, y lo que
+se deshace en la cancha se anula allá.
 """
 from __future__ import annotations
 
@@ -45,7 +47,7 @@ class MatchSession:
     (ver gestures.HandTracker); `faces` es opcional (faces.FaceIdentifier); `replay` también."""
 
     def __init__(self, store: Store, match_id: int, *, hands, faces=None, replay=None,
-                 clips_dir: str | Path = "clips", clip_seconds: float = 180.0,
+                 reporter=None, clips_dir: str | Path = "clips", clip_seconds: float = 300.0,
                  highlight_seconds: float = 30.0,
                  hold_s: float = 0.8, dorsal_timeout: float = 10.0, dorsal_commit_s: float = 1.5,
                  max_face_distance: float = 3.0):
@@ -55,6 +57,7 @@ class MatchSession:
         self.store, self.match_id = store, match_id
         self.sport = get_sport(match["sport"])
         self.hands, self.faces, self.replay = hands, faces, replay
+        self.reporter = reporter
         self.clips_dir, self.clip_seconds = Path(clips_dir), clip_seconds
         self.highlight_seconds = highlight_seconds
         self.dorsal_timeout, self.max_face_distance = dorsal_timeout, max_face_distance
@@ -154,12 +157,18 @@ class MatchSession:
         event_id = self.store.add_event(self.match_id, player_id, event.key)
         name = self.store.get_player(player_id)["name"]
         msg = f"{event.label} de {name} (por {via})"
+        clip = None
         if event.clip and self.replay is not None:
-            self._save_clip(event, event_id, player_id)
+            clip = self._save_clip(event, event_id, player_id)
             msg += " - guardando replay"
+        if self.reporter is not None:
+            spot = self.store.match_player(self.match_id, player_id) or {}
+            self.reporter.report(event_id, event.key, spot.get("side"), spot.get("dorsal"),
+                                 clip.as_posix() if clip else None)
         return Update("event", msg, event_id)
 
-    def _save_clip(self, event: EventType, event_id: int, player_id: int) -> None:
+    def _save_clip(self, event: EventType, event_id: int, player_id: int) -> Path:
+        """Encola el replay completo y el resumen. Devuelve la ruta (relativa) del completo."""
         base = Path(f"partido_{self.match_id}") / f"evento_{event_id}_{event.key}_jugador_{player_id}"
         jobs = [("full", self.clip_seconds, base.with_suffix(".mp4"))]
         if 0 < self.highlight_seconds < self.clip_seconds:
@@ -168,6 +177,7 @@ class MatchSession:
         for kind, seconds, rel in jobs:
             future = self.replay.save_clip(self.clips_dir / rel, seconds=seconds)
             future.add_done_callback(self._clip_done(event_id, player_id, rel, kind))
+        return jobs[0][2]
 
     def _clip_done(self, event_id: int, player_id: int, rel: Path, kind: str):
         def done(f):
@@ -191,6 +201,8 @@ class MatchSession:
             return Update("info", "No hay nada para deshacer")
         for rel in self.store.undo_event(last["id"]):
             (self.clips_dir / rel).unlink(missing_ok=True)
+        if self.reporter is not None:
+            self.reporter.undo(last["id"])
         name = self.store.get_player(last["player_id"])["name"]
         label = self.sport.event(last["type"]).label
         return Update("undo", f"Deshecho: {label} de {name}")
@@ -219,6 +231,8 @@ class MatchSession:
         return seen
 
     def close(self) -> None:
-        """Espera a que terminen de guardarse los clips pendientes."""
+        """Espera a que terminen de guardarse los clips y los envíos a la web pendientes."""
         if self.replay is not None:
             self.replay.close(wait=True)
+        if self.reporter is not None:
+            self.reporter.close(wait=True)

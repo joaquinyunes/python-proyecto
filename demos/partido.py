@@ -1,7 +1,15 @@
-"""PRUEBA 3 - Partido completo: gestos + caras + replay de 3 minutos + estadísticas.
+"""PRUEBA 3 - Partido completo: gestos + caras + replay de 5 minutos + estadísticas.
 
     python demos/partido.py --deporte futbol --jugador Ana:A:10 --jugador Beto:B:7
     python demos/partido.py --partido 1          # partido creado con código (demos/codigos.py)
+
+Para que cada jugada aparezca también en la web del club (SportCenter Pro), creá la planilla
+en la web (Partidos -> Armar la planilla), que los jugadores se sumen con su dorsal, y:
+
+    set SPORTCAM_CAMERA_KEY=...                  # la CAMERA_API_KEY configurada en la web
+    python demos/partido.py --jugador Ana:A:10 --web https://tu-club.com --codigo-web BQRVCY
+
+Los dorsales y equipos (A/B) tienen que coincidir con los de la planilla web.
 
 Cada --jugador es  nombre:equipo(A/B):dorsal.  Si el nombre no existe en la base, se crea.
 Si registraste su cara (demos/caras.py registrar), se reconoce solo; si no, usa el dorsal.
@@ -9,11 +17,12 @@ Si registraste su cara (demos/caras.py registrar), se reconoce solo; si no, usa 
 Cómo se usa durante el partido (el gesto lo hace quien jugó):
   1) Mostrá el número del evento sostenido ~1 s:   1 dedo = gol (fútbol), 2 = asistencia, 3 = atajada
   2) Si la cámara no te reconoce, bajá la mano y mostrá tu número de camiseta (1 y puño = 10).
-  3) En un gol se guarda el replay de los últimos 3 minutos y un resumen de 30 s.
+  3) En un gol se guarda el replay de los últimos 5 minutos y un resumen de 30 s.
   4) Dos manos abiertas (10 dedos) = deshacer el último evento.
 Terminar el partido: q o Esc. Después: python -m sportcam.viewer
 """
 import argparse
+import os
 import sys
 
 import cv2
@@ -21,6 +30,7 @@ from _comun import Ventana, add_video_args, draw_hands, frames, text
 
 from sportcam.faces import FaceIdentifier
 from sportcam.gestures import HandTracker
+from sportcam.remote import WebReporter
 from sportcam.replay import ReplayBuffer
 from sportcam.session import MatchSession
 from sportcam.sports import SPORTS
@@ -45,9 +55,21 @@ def main():
     ap.add_argument("--partido", type=int, help="usar un partido existente (ya con jugadores)")
     ap.add_argument("--db", default="sportcam.db")
     ap.add_argument("--clips", default="clips")
-    ap.add_argument("--clip-segundos", type=float, default=180.0)
+    ap.add_argument("--clip-segundos", type=float, default=300.0,
+                    help="cuánto video se guarda hacia atrás en cada gol (por defecto 5 min)")
     ap.add_argument("--sin-caras", action="store_true", help="no usar reconocimiento facial")
+    ap.add_argument("--web", metavar="URL", help="web del club donde se cargan las jugadas")
+    ap.add_argument("--codigo-web", metavar="CODIGO", help="código de la planilla en la web")
+    ap.add_argument("--clips-url", metavar="URL",
+                    help="dirección https donde quedan publicados los clips (opcional)")
     args = ap.parse_args()
+
+    reporter = None
+    if args.web or args.codigo_web:
+        key = os.environ.get("SPORTCAM_CAMERA_KEY")
+        if not (args.web and args.codigo_web and key):
+            sys.exit("Para la web hacen falta --web, --codigo-web y la variable SPORTCAM_CAMERA_KEY.")
+        reporter = WebReporter(args.web, args.codigo_web, key, clips_base_url=args.clips_url)
 
     store = Store(args.db)
     nombres = {}
@@ -81,7 +103,7 @@ def main():
 
     replay = ReplayBuffer(seconds=args.clip_segundos)
     session = MatchSession(store, match, hands=HandTracker(), faces=faces, replay=replay,
-                           clips_dir=args.clips, clip_seconds=args.clip_segundos)
+                           reporter=reporter, clips_dir=args.clips, clip_seconds=args.clip_segundos)
     win, avisos = Ventana("Partido (q = terminar)", not args.sin_ventana), []   # avisos: (hasta_t, texto)
     print(f"Partido {match} de {SPORTS[args.deporte].name} en curso. q para terminar.")
     try:
@@ -113,8 +135,9 @@ def main():
     for pid, name in nombres.items():
         s = store.player_stats(pid, sport=args.deporte)
         print(f"  {name}: {s['events'] or 'sin eventos'} | {s['wins']}G {s['draws']}E {s['losses']}P")
-    if session.errors:
-        print("Avisos:", *session.errors, sep="\n  ")
+    errors = session.errors + (reporter.errors if reporter else [])
+    if errors:
+        print("Avisos:", *errors, sep="\n  ")
 
 
 if __name__ == "__main__":

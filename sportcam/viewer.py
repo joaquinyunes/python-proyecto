@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import json
 import re
 import time
 from datetime import date
@@ -22,14 +23,28 @@ from .sports import SPORTS, get_sport
 from .tournaments import available_metrics
 from .store import Store
 
-CSS = ("body{font-family:system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem}"
-       "table{border-collapse:collapse}td,th{padding:.3rem .8rem;border-bottom:1px solid #ddd;text-align:left}"
-       "video{width:100%;max-width:640px;background:#000}.clip{margin:1.5rem 0}")
+CSS = (":root{color-scheme:light dark}"
+       "body{font-family:system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem}"
+       "table{border-collapse:collapse}td,th{padding:.3rem .8rem;border-bottom:1px solid #8884;text-align:left}"
+       "video{width:100%;max-width:640px;background:#000}.clip{margin:1.5rem 0}"
+       ".llave{display:flex;gap:1.5rem;overflow-x:auto;padding-bottom:.5rem}"
+       ".ronda{display:flex;flex-direction:column;gap:.6rem;min-width:11rem}"
+       ".cruces{flex:1;display:flex;flex-direction:column;justify-content:space-around;gap:.6rem}"
+       ".cruce{border:1px solid #8886;border-radius:6px;padding:.3rem .6rem;font-size:.9rem}"
+       ".cruce .g{font-weight:700}.cruce small{opacity:.7}")
 
 
-def _page(title: str, body: str) -> bytes:
-    return (f"<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
+def _page(title: str, body: str, refresh: int | None = None) -> bytes:
+    meta = f"<meta http-equiv=refresh content={refresh}>" if refresh else ""
+    return (f"<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>{meta}"
             f"<title>{html.escape(title)}</title><style>{CSS}</style>{body}").encode()
+
+
+def _clip_label(clip: dict) -> str:
+    """'resumen' o 'últimos N min' según lo que dura el clip guardado."""
+    if clip["kind"] == "highlight":
+        return "resumen"
+    return f"últimos {max(1, round(clip['seconds'] / 60))} min"
 
 
 def make_handler(store: Store, clips_dir: Path):
@@ -55,6 +70,8 @@ def make_handler(store: Store, clips_dir: Path):
         def do_GET(self):
             url = urlsplit(self.path)
             path, query = url.path, parse_qs(url.query)
+            if path.startswith("/api/"):
+                return self._api(path[len("/api"):], query)
             if path == "/quiero-jugar":
                 return self._lobby(query)
             if path == "/":
@@ -118,6 +135,48 @@ def make_handler(store: Store, clips_dir: Path):
                     f"{table(posts['incompletos'], 'No hay equipos buscando jugadores para ese filtro.')}")
             self._send(200, _page("Quiero jugar", body))
 
+        # ------------------------------------------------------------- API JSON (solo lectura)
+        def _json(self, status: int, data) -> None:
+            self._send(status, json.dumps(data, ensure_ascii=False, default=str).encode(),
+                       "application/json; charset=utf-8", {"Access-Control-Allow-Origin": "*"})
+
+        def _api(self, path: str, query: dict):
+            """/api/jugadores, /api/jugador/ID, /api/torneo/ID, /api/partido/ID, /api/quiero-jugar"""
+            missing = lambda what: self._json(404, {"error": f"{what} no encontrado"})   # noqa: E731
+            if path == "/jugadores":
+                return self._json(200, [{**p, "matches": store.player_stats(p["id"])["matches"]}
+                                        for p in store.list_players()])
+            if path == "/torneos":
+                return self._json(200, store.list_tournaments())
+            if path == "/quiero-jugar":
+                sport = (query.get("deporte") or [""])[0]
+                try:
+                    day = date.fromisoformat(query["dia"][0]) if query.get("dia") else None
+                except ValueError:
+                    return self._json(400, {"error": "dia debe ser AAAA-MM-DD"})
+                return self._json(200, Lobby(store).list_posts(sport if sport in SPORTS else None, day))
+            if m := re.fullmatch(r"/jugador/(\d+)", path):
+                player = store.get_player(int(m[1]))
+                if player is None:
+                    return missing("jugador")
+                return self._json(200, {"player": player, "stats": store.player_stats(player["id"]),
+                                        "clips": store.list_clips(player_id=player["id"])})
+            if m := re.fullmatch(r"/torneo/(\d+)", path):
+                tid = int(m[1])
+                t = store.get_tournament(tid)
+                if t is None:
+                    return missing("torneo")
+                return self._json(200, {
+                    "tournament": t, "leaderboard": store.leaderboard(tid),
+                    "fixtures": store.tournament_fixtures(tid), "bracket": store.knockout_bracket(tid),
+                    "teams": store.list_teams(tid), "team_standings": store.team_standings(tid),
+                    "team_fixtures": store.team_fixtures(tid)})
+            if m := re.fullmatch(r"/partido/(\d+)", path):
+                if store.get_match(int(m[1])) is None:
+                    return missing("partido")
+                return self._json(200, store.match_summary(int(m[1])))
+            self._json(404, {"error": "ruta desconocida"})
+
         def _name(self, pid: int) -> str:
             return html.escape(store.get_player(pid)["name"])
 
@@ -148,11 +207,37 @@ def make_handler(store: Store, clips_dir: Path):
                     for f in store.team_fixtures(tid))
                 equipos = ("<h2>Equipos</h2><table><tr><th>#<th>Equipo<th>PJ<th>G<th>E<th>P<th>Goles<th>Pts</tr>"
                            f"{filas_e}</table><table><tr><th>Ronda<th>Cruce<th>Estado<th></tr>{cruces_e}</table>")
-            campeon = f"<p><b>Campeón: {self._name(t['champion_id'])}</b></p>" if t["champion_id"] else ""
+            campeon = ""
+            if t["champion_id"]:
+                campeon = f"<p><b>Campeón: {self._name(t['champion_id'])}</b></p>"
+            elif t.get("champion_team_id"):
+                nombre = next(x["name"] for x in store.list_teams(tid) if x["id"] == t["champion_team_id"])
+                campeon = f"<p><b>Campeón: {html.escape(nombre)}</b></p>"
+            llave = self._bracket_html(store.knockout_bracket(tid))
+            calendario = (f"<h2>Calendario</h2><table><tr><th>Ronda<th>Cruce<th>Estado<th></tr>{cruces}</table>"
+                          if cruces else "")
             self._send(200, _page(t["name"], f"<p><a href='/'>&larr; Inicio</a></p><h1>{html.escape(t['name'])}</h1>"
                                   f"{campeon}<p>Gana: {regla}</p><table><tr><th>#<th>Jugador<th>PJ<th>G<th>E<th>P"
-                                  f"<th>Pts</tr>{filas}</table><h2>Calendario</h2><table><tr><th>Ronda<th>Cruce"
-                                  f"<th>Estado<th></tr>{cruces}</table>{equipos}"))
+                                  f"<th>Pts</tr>{filas}</table>{calendario}{llave}{equipos}"))
+
+        def _bracket_html(self, bracket: list[dict]) -> str:
+            if not bracket:
+                return ""
+            cols = []
+            for r in range(1, bracket[0]["rounds"] + 1):
+                cards = []
+                for b in (x for x in bracket if x["round"] == r):
+                    def side(pid, label):
+                        if pid is None:
+                            return "<i>pasa directo</i>" if b["status"] == "libre" else "<i>por definir</i>"
+                        txt = self._name(pid)
+                        return f"<span class=g>{txt}</span>" if b["winner_id"] == pid else txt
+                    ver = f" <a href=/partido/{b['match_id']}>ver</a>" if b["match_id"] else ""
+                    cards.append(f"<div class=cruce>{side(b['a_id'], 'A')}<br>{side(b['b_id'], 'B')}<br>"
+                                 f"<small>{b['status']}</small>{ver}</div>")
+                nombre = html.escape(next(x for x in bracket if x["round"] == r)["round_name"])
+                cols.append(f"<div class=ronda><b>{nombre}</b><div class=cruces>{''.join(cards)}</div></div>")
+            return f"<h2>Llave</h2><div class=llave>{''.join(cols)}</div>"
 
         def _match(self, mid: int):
             if store.get_match(mid) is None:
@@ -165,10 +250,12 @@ def make_handler(store: Store, clips_dir: Path):
                 f"<td>{'' if p['dorsal'] is None else p['dorsal']}"
                 f"<td>{html.escape(', '.join(f'{labels[k]}: {n}' for k, n in sorted(p['events'].items())) or '-')}</tr>"
                 for p in sm["players"])
-            estado = "Terminado" if sm["finished"] else "En juego"
+            estado = "Terminado" if sm["finished"] else "En juego (se actualiza solo)"
+            sets = (f"<p>Sets: {' | '.join(f'{a}-{b}' for a, b in sm['sets'])}</p>" if sm["sets"] else "")
             self._send(200, _page(f"Partido {mid}", f"<p><a href='/'>&larr; Inicio</a></p><h1>Partido {mid}: "
                                   f"{sm['score']['A']} - {sm['score']['B']}</h1><p>{estado} (&#11088; = figura)</p>"
-                                  f"<table><tr><th>Jugador<th>Equipo<th>N&deg;<th>Acciones</tr>{filas}</table>"))
+                                  f"{sets}<table><tr><th>Jugador<th>Equipo<th>N&deg;<th>Acciones</tr>{filas}</table>",
+                                  refresh=None if sm["finished"] else 10))
 
         def _player(self, pid: int):
             player = store.get_player(pid)
@@ -180,7 +267,7 @@ def make_handler(store: Store, clips_dir: Path):
             clips = "".join(
                 f"<div class=clip><b>{html.escape(labels.get(c['event_type'], c['event_type']))}</b> - "
                 f"{time.strftime('%d/%m/%Y %H:%M', time.localtime(c['event_ts']))} "
-                f"({'resumen' if c['kind'] == 'highlight' else 'últimos 3 min'}, partido {c['match_id']})<br><video controls preload=metadata "
+                f"({_clip_label(c)}, partido {c['match_id']})<br><video controls preload=metadata "
                 f"src='/clips/{html.escape(c['path'], quote=True)}'></video></div>"
                 for c in store.list_clips(player_id=pid)) or "<p>Todavía no hay jugadas guardadas.</p>"
             body = (f"<p><a href='/'>&larr; Jugadores</a></p><h1>{html.escape(player['name'])}</h1>"
